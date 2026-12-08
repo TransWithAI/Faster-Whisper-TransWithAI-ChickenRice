@@ -77,8 +77,9 @@ jobs:
             env_name: "faster-whisper-rocm"
             artifact_suffix: "gfx103x_dgpu"
             ctranslate2_wheel_url: "https://github.com/TransWithAI/CTranslate2/releases/download/v4.7.2/ctranslate2-4.7.1-cp310-cp310-win_amd64.whl"
-            rocm_sdk_core_url: "https://repo.radeon.com/rocm/windows/rocm-rel-7.1.1/rocm_sdk_core-0.1.dev0-py3-none-win_amd64.whl"
-            rocm_sdk_libraries_url: "https://repo.radeon.com/rocm/windows/rocm-rel-7.1.1/rocm_sdk_libraries_custom-0.1.dev0-py3-none-win_amd64.whl"
+            # Pin the core and family libraries from the same AMD Windows build.
+            rocm_sdk_core_url: "https://rocm.nightlies.amd.com/v2/gfx103X-dgpu/rocm_sdk_core-7.13.0a20260421-py3-none-win_amd64.whl#sha256=29c06c5661513752e4f9c3fc0e4137d4c5a27b23edf7b0f1a1e5ac4f83f8646c"
+            rocm_sdk_libraries_url: "https://rocm.nightlies.amd.com/v2/gfx103X-dgpu/rocm_sdk_libraries_gfx103x_dgpu-7.13.0a20260421-py3-none-win_amd64.whl#sha256=8ea3e4edcd8bc496ec3e8cdb25e6d8a5c1a3b10863938b75ce9e62c3ea9a6755"
           - accel: "rocm"
             build_label: "AMD gfx110X-all"
             cuda: "rocm"
@@ -158,6 +159,20 @@ jobs:
       run: |
         echo "Installing ROCm runtime wheels for ${{ matrix.build.rocm_family }}..."
         python -m pip install "${{ matrix.build.rocm_sdk_core_url }}" "${{ matrix.build.rocm_sdk_libraries_url }}"
+
+    - name: Expose the gfx103X libraries at CTranslate2's expected path
+      if: matrix.build.artifact_suffix == 'gfx103x_dgpu'
+      run: |
+        python - <<'PY'
+        import subprocess, sysconfig
+        from pathlib import Path
+        site = Path(sysconfig.get_path("purelib"))
+        family = site / "_rocm_sdk_libraries_gfx103X_dgpu"
+        # CTranslate2's Windows wheel loads DLLs from the custom directory.
+        # project.spec also collects its contents under that name in the bundle.
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J",
+                        str(site / "_rocm_sdk_libraries_custom"), str(family)], check=True)
+        PY
 
     - name: Map libhipblas.dll to hipblas.dll (ROCm 7.1.1 compat)
       if: matrix.build.accel == 'rocm'
@@ -393,6 +408,16 @@ jobs:
         export PYTHONPATH="${PYTHONPATH}:${PWD}/src"
 
         python build_windows.py
+
+    - name: Verify gfx103X rocBLAS data in the packaged engine
+      if: matrix.build.artifact_suffix == 'gfx103x_dgpu'
+      run: |
+        library=dist/faster_whisper_transwithai_chickenrice/_internal/_rocm_sdk_libraries_custom/bin/rocblas/library
+        for arch in gfx1030 gfx1031 gfx1032 gfx1034; do
+          for file in "TensileLibrary_lazy_${arch}.dat" "Kernels.so-000-${arch}.hsaco"; do
+            test -s "$library/$file" || { echo "::error::Missing or empty rocBLAS file: $library/$file"; exit 1; }
+          done
+        done
 
     - name: Copy models to distribution
       run: |
